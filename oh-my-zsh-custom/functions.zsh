@@ -162,3 +162,8 @@ function updatedotfiles() {
     echo "✅ All done!"
     cd "$original_dir"
 }
+
+# PyPI download stats (completion set in zshrc, after compinit)
+function o() {
+    pypistats overall "$@"
+}

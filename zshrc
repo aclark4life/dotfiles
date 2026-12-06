@@ -33,6 +33,7 @@ setopt share_history
 unsetopt AUTO_CD
 
 fpath+=~/.zfunc; autoload -Uz compinit; compinit
+compdef '_message "PyPI package name"' o  # no file/dir completion for o()
 
 zstyle ':completion:*' menu select
 
