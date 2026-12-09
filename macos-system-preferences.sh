@@ -250,6 +250,127 @@ PYEOF
   eval "$nullglob_was_set"
 fi
 
+# Pinned tabs. There's no pref or enterprise policy for pinned tabs; they
+# live only in the session store (sessionstore.jsonlz4, Mozilla's
+# "mozLz40" header + LZ4 block). Firefox restores pinned tabs at startup
+# even when "Open previous windows and tabs" is off, so we merge any missing
+# URLs into that file as pinned tabs. Edit FIREFOX_PINNED_TABS to add more.
+FIREFOX_PINNED_TABS=(
+  "https://mail.google.com"
+  "https://chat.google.com"
+  "https://gemini.google.com"
+  "https://github.com"
+  "https://aclark.net"
+  "https://aclark.net/lounge/"
+  "http://pws/emby"
+)
+echo "🦊 Firefox: adding pinned tabs..."
+if pgrep -x firefox >/dev/null 2>&1; then
+  echo "  ⚠️  Firefox is running; quit it and re-run this script (Firefox" \
+       "rewrites sessionstore.jsonlz4 on exit, which would undo this change)."
+elif ! command -v uv >/dev/null 2>&1; then
+  echo "  ⚠️  uv not found (needed for the lz4 module), skipping."
+else
+  nullglob_was_set=$(shopt -p nullglob)
+  shopt -s nullglob
+  firefox_profiles=("$HOME/Library/Application Support/Firefox/Profiles"/*)
+  if [[ ${#firefox_profiles[@]} -eq 0 ]]; then
+    echo "  ⚠️  No Firefox profiles found, skipping."
+  else
+    for profile in "${firefox_profiles[@]}"; do
+      [[ -d "$profile" ]] || continue
+      run uv run --quiet --no-project --with lz4 python3 - \
+        "$profile/sessionstore.jsonlz4" "${FIREFOX_PINNED_TABS[@]}" <<'PYEOF'
+import json
+import sys
+from pathlib import Path
+
+import lz4.block
+
+MAGIC = b"mozLz40\0"
+# JSON-serialized system principal, as Firefox itself writes for tabs it
+# opens on startup.
+SYSTEM_PRINCIPAL = '{"3":{}}'
+
+path = Path(sys.argv[1])
+urls = sys.argv[2:]
+
+if path.exists():
+    raw = path.read_bytes()
+    if not raw.startswith(MAGIC):
+        print(f"  ⚠️  {path} isn't a mozLz4 file, skipping.")
+        sys.exit(0)
+    session = json.loads(lz4.block.decompress(raw[len(MAGIC):]))
+else:
+    session = {"version": ["sessionrestore", 1], "windows": [], "selectedWindow": 1}
+
+windows = session.setdefault("windows", [])
+if not windows:
+    windows.append({"tabs": [], "selected": 1})
+    session["selectedWindow"] = 1
+
+
+def tab_url(tab):
+    entries = tab.get("entries") or []
+    idx = tab.get("index", len(entries)) - 1
+    return entries[idx].get("url") if 0 <= idx < len(entries) else None
+
+
+# Treat a pinned tab as a match if it's anywhere under the URL (e.g.
+# https://mail.google.com/mail/u/0/#inbox for https://mail.google.com).
+pinned = [
+    tab_url(t)
+    for w in windows
+    for t in w.get("tabs", [])
+    if t.get("pinned") and tab_url(t)
+]
+# Each pinned tab only counts toward the most specific URL it matches, so a
+# pinned https://aclark.net/lounge/ doesn't also satisfy https://aclark.net.
+def under(page, url):
+    base = url.rstrip("/")
+    return page == base or page.startswith(base + "/")
+
+
+covered = set()
+for p in pinned:
+    matches = [u for u in urls if under(p, u)]
+    if matches:
+        covered.add(max(matches, key=lambda u: len(u.rstrip("/"))))
+missing = [u for u in urls if u not in covered]
+if not missing:
+    print("  ℹ️  Pinned tabs already present.")
+    sys.exit(0)
+
+window = windows[0]
+tabs = window.setdefault("tabs", [])
+# Pinned tabs must come before unpinned ones; append after existing pins.
+insert_at = sum(1 for t in tabs if t.get("pinned"))
+had_tabs = bool(tabs)
+for offset, url in enumerate(missing):
+    tabs.insert(insert_at + offset, {
+        "entries": [{"url": url, "title": url, "triggeringPrincipal_base64": SYSTEM_PRINCIPAL}],
+        "index": 1,
+        "pinned": True,
+        "hidden": False,
+        "attributes": {},
+    })
+# Keep the same tab selected (indexes are 1-based).
+selected = window.get("selected", 1)
+if not had_tabs:
+    window["selected"] = 1
+elif selected > insert_at:
+    window["selected"] = selected + len(missing)
+
+data = json.dumps(session, separators=(",", ":")).encode()
+path.write_bytes(MAGIC + lz4.block.compress(data))
+for url in missing:
+    print(f"  ✅ Pinned {url}")
+PYEOF
+    done
+  fi
+  eval "$nullglob_was_set"
+fi
+
 # --- Lock Screen -------------------------------------------------------------
 # Turn display off: Never (applies to all power sources)
 echo "🔒 Lock Screen: display never turns off..."
